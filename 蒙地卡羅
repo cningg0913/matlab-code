@@ -1,0 +1,135 @@
+% 蒙地卡羅測試 (動態回撤破產 + 歷史抽樣 Bootstrapping 專業版)
+
+% --- 1. 設定基本參數 ---
+numRuns = 10;                % 外層迴圈：總共測試幾次
+numSimulations = 10000;      % 內層迴圈：每次測試的模擬路徑數
+initialCapital = 10000;      % 初始資金
+maxAllowedDrawdown = 5000;   % 不能接受的回撤金額
+ 
+% --- 2. 載入檔案 ---
+% 記得換成你實際的路徑與檔名
+filename = '/Users/chenwei/Downloads/NAS100-1H-TP5段+減碼再進場_PEPPERSTONE_NAS100_2026-06-16.csv'; 
+
+try
+    opts = detectImportOptions(filename);
+    opts.VariableNamingRule = 'preserve'; 
+    data = readtable(filename, opts);
+catch ME
+    error('讀取失敗，請確認檔案路徑與名稱是否正確。');
+end
+
+timeColumn = 'Date and time';
+targetColumn = 'Net PnL USD'; 
+typeColumn = 'Type';
+
+% --- 3. 過濾與時間分組 (還原真實波段) ---
+isExit = contains(data.(typeColumn), 'Exit');
+exitRows = data(isExit, :); 
+exitTimes = string(exitRows.(timeColumn)); 
+pnlValues = exitRows.(targetColumn);
+validIdx = ~isnan(pnlValues);
+exitTimes = exitTimes(validIdx);
+pnlValues = pnlValues(validIdx);
+
+[G, ~] = findgroups(exitTimes);
+profitData = splitapply(@sum, pnlValues, G);
+numDays = length(profitData); 
+
+fprintf('\n======================================================\n');
+fprintf('資料處理完成！歷史總交易為 %d 筆獨立波段。\n', numDays);
+fprintf('開始執行蒙地卡羅測試：共 %d 次，每次 %d 條模擬路徑\n', numRuns, numSimulations);
+fprintf('======================================================\n');
+
+figure('Name', '蒙地卡羅測試 (動態回撤破產版)', 'Position', [100, 100, 1500, 600]);
+
+% --- 4. 開始 10 次連續測試 ---
+for runIdx = 1:numRuns
+    
+    portfolioValue = zeros(numSimulations, numDays); 
+    
+    for i = 1:numSimulations
+        % 歷史抽樣：直接從真實損益池中隨機抽取
+        sampledProfits = datasample(profitData, numDays);
+        
+        currentValue = initialCapital; 
+        valueHistory = zeros(numDays, 1); 
+ 
+        for day = 1:numDays
+            currentValue = currentValue + sampledProfits(day); 
+            
+            % 為了讓你可以看到完整的 MDD 分布，這裡不提早中斷迴圈
+            % (如果提早中斷，MDD 就永遠只會顯示 5000，無法知道最慘到底有多慘)
+            if currentValue <= 0
+                currentValue = 0;
+                valueHistory(day:end) = 0;
+                break;
+            end
+            valueHistory(day) = currentValue;
+        end
+        portfolioValue(i, :) = valueHistory';
+    end
+    
+    % --- 【核心修正】：計算每條獨立路徑的真實 MDD 與動態破產 ---
+    fullPaths = [repmat(initialCapital, numSimulations, 1), portfolioValue];
+    
+    % 算出每一條平行宇宙各自的歷史最高點 (滾動最高點)
+    peaks = cummax(fullPaths, 2);
+    % 算出每一天從最高點往下跌的金額
+    drawdowns = peaks - fullPaths;
+    % 取出每條路徑自己經歷過的「最大回撤」
+    maxDD_per_path = max(drawdowns, [], 2); 
+    
+    % 動態破產判定：只要這條路徑的 MDD 大於等於你設定的「不能接受的回撤金額」，就是破產
+    ruinProb = sum(maxDD_per_path >= maxAllowedDrawdown) / numSimulations * 100;
+    
+    % 從 10000 個 MDD 中，找出中位數與 5% 最慘的情況
+    median_MDD = prctile(maxDD_per_path, 50); 
+    maxDD_5pct = prctile(maxDD_per_path, 95); 
+    
+    if maxDD_5pct == 0; maxDD_5pct = 1; end % 防呆
+    
+    % --- 計算其他指標 ---
+    prctileValues = prctile(portfolioValue, [5, 50, 95], 1);
+    finalPortfolioValue = portfolioValue(:, end); 
+    meanFinal = mean(finalPortfolioValue);
+    stdFinal = std(finalPortfolioValue);
+    winRate = sum(finalPortfolioValue > initialCapital) / numSimulations * 100;
+    
+    sharpeRatio = (meanFinal - initialCapital) / stdFinal;
+    
+    % 收益回撤比 (使用中位數利潤 / 5%悲觀MDD)
+    medianNetProfit = prctileValues(2, end) - initialCapital;
+    calmarRatio = medianNetProfit / maxDD_5pct;
+
+    % --- 顯示結果 ---
+    fprintf('【第 %2d 次測試】 平均最終資金: %9.2f USD | 獲利機率: %6.2f%% | 夏普值：%5.2f | 破產機率：%5.2f%% | 預期MDD: %7.2f | 5%%最悲觀MDD: %8.2f USD | 收益回測比：%5.2f\n', ...
+            runIdx, meanFinal, winRate, sharpeRatio, ruinProb, median_MDD, maxDD_5pct, calmarRatio);
+
+    % --- 繪圖 ---
+    subplot(2, 5, runIdx); 
+    hold on;
+    p1 = plot(prctileValues(3, :), 'g--', 'LineWidth', 1.5); 
+    p2 = plot(prctileValues(2, :), 'b-', 'LineWidth', 2);    
+    p3 = plot(prctileValues(1, :), 'r--', 'LineWidth', 1.5); 
+    title(sprintf('第 %d 次測試', runIdx));
+    grid on;
+    
+    if runIdx > 5
+        xlabel('交易批次 (次)');
+    end
+    if runIdx == 1 || runIdx == 6
+        ylabel('資金 (USD)');
+    end
+    if runIdx == 1
+        legend([p1, p2, p3], {'95% 樂觀預期', '50% 預期表現', '5% 悲觀風險底線'}, 'Location', 'northwest', 'FontSize', 8);
+    end
+    hold off;
+end
+
+% --- 5. 輸出結尾說明 ---
+fprintf('======================================================\n');
+fprintf('破產機率： 出現不能接受的回撤金額的機率％\n');
+fprintf('5%% 悲觀預期： 最大回撤金額是否在你的忍受範圍內？\n');
+fprintf('收益回撤比： 藍線（預期中位數）的淨利，除以紅線（最悲觀）的最大跌幅，是否大於 1.5？\n');
+fprintf('======================================================\n');
+fprintf('測試全數完成！\n');
